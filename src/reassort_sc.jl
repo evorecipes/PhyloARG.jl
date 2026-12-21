@@ -1,0 +1,539 @@
+# ==============================================================================
+# reassort_sc.jl
+# End-to-end ForwardDiff-differentiable Structured Epidemic Coalescent with
+# Co-Infection & Reassortment (`ReassortSC`) log-likelihoods, plus matched
+# Single-Tree Volz SC and Constant-Rate CoalRe (with exact closed-form profile
+# MLE over constant ρ) baselines.
+# ==============================================================================
+
+struct _ARGEvent
+    height::Float64
+    kind::ARGNodeKind
+    node_id::Int
+end
+
+# Precompute child-edge and parent-edge adjacency lists for a ReassortmentARG
+function _arg_adjacency(arg::ReassortmentARG)
+    nn = length(arg.nodes)
+    in_edges = [ARGEdge[] for _ in 1:nn]   # edges entering node from past (parent -> node)
+    out_edges = [ARGEdge[] for _ in 1:nn]  # edges leaving node to present (node -> child)
+    for e in arg.edges
+        push!(out_edges[e.parent], e)
+        push!(in_edges[e.child], e)
+    end
+    return in_edges, out_edges
+end
+
+# Build chronologically ascending (in backward height) event schedule for `arg`
+function _arg_events(arg::ReassortmentARG)
+    evs = _ARGEvent[]
+    sizehint!(evs, length(arg.nodes))
+    for n in arg.nodes
+        if n.kind == NODE_SAMPLE || n.kind == NODE_COALESCENCE || n.kind == NODE_REASSORTMENT
+            push!(evs, _ARGEvent(n.height, n.kind, n.id))
+        end
+    end
+    # Sort by height ascending; ties broken: SAMPLE before COALESCENCE before REASSORTMENT
+    sort!(evs; by = e -> (e.height, Int(e.kind), e.node_id))
+    return evs
+end
+
+# Compute effective (non-MRCA) segment count on `mask` given active segment counts
+@inline function _effective_seg_count(mask::UInt64, seg_counts::Vector{Int}, nseg::Int, all_sampled::Bool)::Int
+    if !all_sampled
+        return count_ones(mask)
+    end
+    c = 0
+    for s in 1:nseg
+        if (mask & segment_bit(s)) != UInt64(0) && seg_counts[s] > 1
+            c += 1
+        end
+    end
+    return c
+end
+
+# Single RK4 step for Volz backward lineage-state ODE dp/dh for a vector of active deme vectors
+function _volz_rk4_step!(
+    p_vecs::Vector{Vector{T}},
+    traj::TFGYC{T},
+    h0::Float64,
+    dh::Float64
+) where {T<:Real}
+    m = ndemes(traj)
+    m <= 1 && return nothing
+
+    function _rate_matrix(h::Float64)
+        F, G, Y, _ = eval_tfgyc(traj, h)
+        Q = zeros(T, m, m)
+        for l in 1:m
+            Yl = max(Y[l], T(1e-9))
+            row_sum = zero(T)
+            for k in 1:m
+                k == l && continue
+                # Backward transition rate l -> k
+                r = (G[k, l] + F[k, l]) / Yl
+                Q[k, l] = r
+                row_sum += r
+            end
+            Q[l, l] = -row_sum
+        end
+        return Q
+    end
+
+    Q1 = _rate_matrix(h0)
+    Q2 = _rate_matrix(h0 + 0.5 * dh)
+    Q4 = _rate_matrix(h0 + dh)
+
+    for p in p_vecs
+        k1 = Q1 * p
+        k2 = Q2 * (p .+ (0.5 * dh) .* k1)
+        k3 = Q2 * (p .+ (0.5 * dh) .* k2)
+        k4 = Q4 * (p .+ dh .* k3)
+        p_new = p .+ (dh / 6.0) .* (k1 .+ 2.0 .* k2 .+ 2.0 .* k3 .+ k4)
+        # Keep probabilities strictly on the simplex
+        s = zero(T)
+        for j in 1:m
+            v = p_new[j] > zero(T) ? p_new[j] : zero(T)
+            p_new[j] = v
+            s += v
+        end
+        if s > zero(T)
+            inv_s = one(T) / s
+            for j in 1:m
+                p[j] = p_new[j] * inv_s
+            end
+        end
+    end
+    return nothing
+end
+
+# Instantaneous coalescent + reassortment hazard given active state vectors and effective seg counts
+function _instant_hazards(
+    p_vecs::Vector{Vector{T}},
+    eff_s::Vector{Int},
+    traj::TFGYC{T},
+    h::Float64,
+    const_rho::Union{Nothing, T}
+) where {T<:Real}
+    n_act = length(p_vecs)
+    m = ndemes(traj)
+    F, _, Y, R = eval_tfgyc(traj, h)
+
+    λ_coal = zero(T)
+    if m == 1
+        Y1 = max(Y[1], T(1e-9))
+        npairs = n_act * (n_act - 1) ÷ 2
+        λ_coal = T(npairs) * (T(2) * F[1, 1] / (Y1 * Y1))
+    else
+        # Precompute total lineage occupancy vector A[k] = sum_i p_i[k]
+        # sum_{i<j} p_i' M p_j = 0.5 * (A' M A - sum_i p_i' M p_i) — O(n_act * m^2) instead of O(n_act^2 * m^2)!
+        A = zeros(T, m)
+        for i in 1:n_act
+            @inbounds for k in 1:m
+                A[k] += p_vecs[i][k]
+            end
+        end
+        # Symmetric pairwise coalescent rate matrix M[k,l] = (F[k,l] + F[l,k]) / (Y[k]*Y[l])
+        M = Matrix{T}(undef, m, m)
+        for k in 1:m
+            Yk = max(Y[k], T(1e-9))
+            for l in 1:m
+                Yl = max(Y[l], T(1e-9))
+                M[k, l] = (F[k, l] + F[l, k]) / (Yk * Yl)
+            end
+        end
+        quad_A = zero(T)
+        for k in 1:m, l in 1:m
+            quad_A += A[k] * M[k, l] * A[l]
+        end
+        quad_self = zero(T)
+        for i in 1:n_act
+            pi = p_vecs[i]
+            for k in 1:m, l in 1:m
+                quad_self += pi[k] * M[k, l] * pi[l]
+            end
+        end
+        λ_coal = T(0.5) * max(zero(T), quad_A - quad_self)
+    end
+
+    λ_rec = zero(T)
+    for i in 1:n_act
+        s = eff_s[i]
+        if s >= 2
+            split_prob = 1.0 - ldexp(1.0, 1 - s)
+            if const_rho !== nothing
+                λ_rec += T(split_prob) * const_rho
+            elseif m == 1
+                λ_rec += T(split_prob) * R[1]
+            else
+                ri = zero(T)
+                pi = p_vecs[i]
+                for k in 1:m
+                    ri += pi[k] * R[k]
+                end
+                λ_rec += T(split_prob) * ri
+            end
+        end
+    end
+
+    return λ_coal, λ_rec
+end
+
+"""
+    reassort_sc_logpdf(arg::ReassortmentARG, traj::TFGYC{T}; nsub=4, const_rho=nothing, return_details=false) -> T
+
+Evaluate the exact **Structured Epidemic Coalescent with Co-Infection & Reassortment
+(`ReassortSC`)** log-likelihood of `arg` under demographic trajectory `traj`.
+
+Fully `ForwardDiff`-differentiable with respect to all parameters inside `traj` (and `const_rho`).
+
+- When `const_rho === nothing` (default): uses the time-varying, prevalence-coupled,
+  deme-specific co-infection reassortment hazards `traj.Rs[k]` with the **hard physical
+  co-location constraint** at every reassortment node (both parental lineages inherit the
+  posterior co-infection deme distribution `p_rec[k] ∝ p_child[k] * ρ_k(h)`).
+- When `const_rho !== nothing`: evaluates the matched **constant-rate `CoalRe`** baseline
+  with spatially and temporally uniform reassortment rate `const_rho` (same demographic
+  coalescent trajectory `F, G, Y`).
+- Set `return_details = true` to return a `NamedTuple` containing `(loglik, coal_loglik,
+  rec_loglik, rec_exposure, node_posteriors)`.
+"""
+function reassort_sc_logpdf(
+    arg::ReassortmentARG,
+    traj::TFGYC{T};
+    nsub::Int = 4,
+    const_rho::Union{Nothing, Real} = nothing,
+    return_details::Bool = false
+) where {T<:Real}
+    RT = const_rho === nothing ? T : promote_type(T, typeof(const_rho))
+    crho = const_rho === nothing ? nothing : RT(const_rho)
+
+    m = ndemes(traj)
+    nseg = arg.nsegments
+    _, out_edges = _arg_adjacency(arg)
+    evs = _arg_events(arg)
+    ns_total = nsamples(arg)
+
+    # Map edge-key (child_node_id, edge_mask) -> index in active vectors
+    # Because a reassortment node spawns TWO upward edges with distinct masks from the SAME node_id,
+    # indexing active lineages by `(source_node_id, mask)` uniquely identifies every active branch!
+    active_keys = Tuple{Int, UInt64}[]
+    p_vecs = Vector{Vector{RT}}()
+    seg_counts = zeros(Int, nseg)
+    seen_samples = 0
+
+    coal_ll = zero(RT)
+    rec_ll = zero(RT)
+    rec_exposure = zero(RT)   # ∫ ∑_{i: s_i >= 2} (1 - 2^(1 - s_i)) dh (for exact CoalRe MLE!)
+    node_posteriors = return_details ? Dict{Int, Vector{Float64}}() : nothing
+
+    prev_h = evs[1].height
+    eps_rate = RT(1e-300)
+
+    # Lift traj if RT != T (only occurs when const_rho is a Dual while traj is Float64)
+    traj_RT = RT === T ? traj : TFGYC{RT}(
+        traj.times, traj.heights,
+        [RT.(F) for F in traj.Fs], [RT.(G) for G in traj.Gs],
+        [RT.(Y) for Y in traj.Ys], [RT.(D) for D in traj.Ds],
+        [RT.(R) for R in traj.Rs], [RT.(I2) for I2 in traj.I2s],
+        [RT.(S) for S in traj.Ss], traj.demes
+    )
+
+    for ev in evs
+        h_curr = ev.height
+        dh_tot = h_curr - prev_h
+
+        # 1. Integrate survival hazards and backward Volz lineage states over [prev_h, h_curr]
+        if dh_tot > 0.0 && !isempty(active_keys)
+            all_sampled = (seen_samples == ns_total)
+            eff_s = Int[_effective_seg_count(k[2], seg_counts, nseg, all_sampled) for k in active_keys]
+
+            # Exposure for constant-rate CoalRe exact MLE
+            split_sum = 0.0
+            for s in eff_s
+                if s >= 2
+                    split_sum += 1.0 - ldexp(1.0, 1 - s)
+                end
+            end
+            rec_exposure += RT(split_sum * dh_tot)
+
+            # Sub-step trapezoidal integration + RK4 state propagation
+            nsteps = max(nsub, ceil(Int, dh_tot / max(1e-6, (traj.heights[end] / 200.0))))
+            dt = dh_tot / nsteps
+            h_sub = prev_h
+            λc0, λr0 = _instant_hazards(p_vecs, eff_s, traj_RT, h_sub, crho)
+            for _ in 1:nsteps
+                if m > 1
+                    _volz_rk4_step!(p_vecs, traj_RT, h_sub, dt)
+                end
+                h_next = h_sub + dt
+                λc1, λr1 = _instant_hazards(p_vecs, eff_s, traj_RT, h_next, crho)
+                coal_ll -= RT(0.5 * dt) * (λc0 + λc1)
+                rec_ll -= RT(0.5 * dt) * (λr0 + λr1)
+                h_sub = h_next
+                λc0, λr0 = λc1, λr1
+            end
+        end
+        prev_h = h_curr
+
+        # 2. Process discrete event at h_curr
+        node = arg.nodes[ev.node_id]
+
+        if ev.kind == NODE_SAMPLE
+            seen_samples += 1
+            p_init = zeros(RT, m)
+            if 1 <= node.deme <= m
+                p_init[node.deme] = one(RT)
+            else
+                fill!(p_init, one(RT) / RT(m))
+            end
+            push!(active_keys, (node.id, node.mask))
+            push!(p_vecs, p_init)
+            for s in 1:nseg
+                if (node.mask & segment_bit(s)) != UInt64(0)
+                    seg_counts[s] += 1
+                end
+            end
+
+        elseif ev.kind == NODE_COALESCENCE
+            ch = out_edges[node.id]
+            length(ch) == 2 || error("Coalescence node $(node.id) expected 2 child edges, got $(length(ch))")
+            k1 = (ch[1].child, ch[1].mask)
+            k2 = (ch[2].child, ch[2].mask)
+            idx1 = findfirst(==(k1), active_keys)
+            idx2 = findfirst(==(k2), active_keys)
+            (idx1 !== nothing && idx2 !== nothing) ||
+                error("Missing active child lineage at coalescence node $(node.id): $k1, $k2")
+
+            p1 = p_vecs[idx1]
+            p2 = p_vecs[idx2]
+            F, _, Y, _ = eval_tfgyc(traj_RT, h_curr)
+
+            if m == 1
+                Y1 = max(Y[1], RT(1e-9))
+                rate_ij = RT(2) * F[1, 1] / (Y1 * Y1)
+                coal_ll += log(max(rate_ij, eps_rate))
+                p_parent = RT[one(RT)]
+            else
+                # Ordered parent state contributions: k is parent, l is child
+                w_parent = zeros(RT, m)
+                rate_ij = zero(RT)
+                for k in 1:m
+                    Yk = max(Y[k], RT(1e-9))
+                    wk = zero(RT)
+                    for l in 1:m
+                        Yl = max(Y[l], RT(1e-9))
+                        contrib = (p1[k] * p2[l] + p2[k] * p1[l]) * (F[k, l] / (Yk * Yl))
+                        wk += contrib
+                    end
+                    w_parent[k] = wk
+                    rate_ij += wk
+                end
+                coal_ll += log(max(rate_ij, eps_rate))
+                p_parent = rate_ij > eps_rate ? (w_parent ./ rate_ij) : fill(one(RT) / RT(m), m)
+            end
+
+            if return_details
+                node_posteriors[node.id] = Float64.(ForwardDiff.value.(p_parent))
+            end
+
+            # Update segment counts
+            overlap = ch[1].mask & ch[2].mask
+            for s in 1:nseg
+                if (overlap & segment_bit(s)) != UInt64(0)
+                    seg_counts[s] -= 1
+                end
+            end
+
+            # Remove idx1 and idx2 (higher index first)
+            hi, lo = idx1 > idx2 ? (idx1, idx2) : (idx2, idx1)
+            deleteat!(active_keys, hi); deleteat!(p_vecs, hi)
+            deleteat!(active_keys, lo); deleteat!(p_vecs, lo)
+
+            union_m = ch[1].mask | ch[2].mask
+            push!(active_keys, (node.id, union_m))
+            push!(p_vecs, p_parent)
+
+        elseif ev.kind == NODE_REASSORTMENT
+            ch = out_edges[node.id]
+            length(ch) == 1 || error("Reassortment node $(node.id) expected 1 child edge, got $(length(ch))")
+            kc = (ch[1].child, ch[1].mask)
+            idxc = findfirst(==(kc), active_keys)
+            idxc !== nothing || error("Missing active child lineage at reassortment node $(node.id): $kc")
+
+            m_left = node.left_mask
+            m_right = node.right_mask
+            if m_left == UInt64(0) || m_right == UInt64(0)
+                parent_edges = ARGEdge[e for e in arg.edges if e.child == node.id]
+                length(parent_edges) == 2 ||
+                    error("Reassortment node $(node.id) missing split masks and has $(length(parent_edges)) parent edges")
+                m_left = parent_edges[1].mask
+                m_right = parent_edges[2].mask
+            end
+
+            all_sampled = (seen_samples == ns_total)
+            sc = _effective_seg_count(ch[1].mask, seg_counts, nseg, all_sampled)
+            if sc < 2
+                # Zero-probability ghost reassortment above a segment's MRCA
+                return return_details ? (
+                    loglik = RT(-Inf), coal_loglik = coal_ll, rec_loglik = RT(-Inf),
+                    rec_exposure = rec_exposure, node_posteriors = node_posteriors
+                ) : RT(-Inf)
+            end
+
+            # Specific unordered bipartition probability = 2^(1 - sc)
+            part_prob = ldexp(1.0, 1 - sc)
+            pc = p_vecs[idxc]
+
+            if crho !== nothing
+                # Constant-rate CoalRe: spatially uniform ρ, no co-location state reweighting
+                rate_split = RT(part_prob) * crho
+                rec_ll += log(max(rate_split, eps_rate))
+                p_rec = copy(pc)
+            elseif m == 1
+                _, _, _, R = eval_tfgyc(traj_RT, h_curr)
+                rate_split = RT(part_prob) * R[1]
+                rec_ll += log(max(rate_split, eps_rate))
+                p_rec = RT[one(RT)]
+            else
+                # Hard physical co-location constraint: split occurs in deme k with weight p_c[k] * ρ_k(h)
+                _, _, _, R = eval_tfgyc(traj_RT, h_curr)
+                w_rec = Vector{RT}(undef, m)
+                tot_rho = zero(RT)
+                for k in 1:m
+                    wk = pc[k] * R[k]
+                    w_rec[k] = wk
+                    tot_rho += wk
+                end
+                rate_split = RT(part_prob) * tot_rho
+                rec_ll += log(max(rate_split, eps_rate))
+                p_rec = tot_rho > eps_rate ? (w_rec ./ tot_rho) : copy(pc)
+            end
+
+            if return_details
+                node_posteriors[node.id] = Float64.(ForwardDiff.value.(p_rec))
+            end
+
+            # Replace child branch with TWO parent branches BOTH carrying p_rec (co-located!)
+            active_keys[idxc] = (node.id, m_left)
+            p_vecs[idxc] = copy(p_rec)
+            push!(active_keys, (node.id, m_right))
+            push!(p_vecs, copy(p_rec))
+        end
+    end
+
+    # Right-censored survival integral from last event up to horizon_height (if > 1 lineage still active)
+    h_end = min(arg.horizon_height, traj.heights[end])
+    dh_tail = h_end - prev_h
+    if dh_tail > 1e-12 && length(active_keys) > 1
+        all_sampled = (seen_samples == ns_total)
+        eff_s = Int[_effective_seg_count(k[2], seg_counts, nseg, all_sampled) for k in active_keys]
+        split_sum = 0.0
+        for s in eff_s
+            if s >= 2
+                split_sum += 1.0 - ldexp(1.0, 1 - s)
+            end
+        end
+        rec_exposure += RT(split_sum * dh_tail)
+        nsteps = max(nsub, ceil(Int, dh_tail / max(1e-6, (traj.heights[end] / 200.0))))
+        dt = dh_tail / nsteps
+        h_sub = prev_h
+        λc0, λr0 = _instant_hazards(p_vecs, eff_s, traj_RT, h_sub, crho)
+        for _ in 1:nsteps
+            if m > 1
+                _volz_rk4_step!(p_vecs, traj_RT, h_sub, dt)
+            end
+            h_next = h_sub + dt
+            λc1, λr1 = _instant_hazards(p_vecs, eff_s, traj_RT, h_next, crho)
+            coal_ll -= RT(0.5 * dt) * (λc0 + λc1)
+            rec_ll -= RT(0.5 * dt) * (λr0 + λr1)
+            h_sub = h_next
+            λc0, λr0 = λc1, λr1
+        end
+    end
+
+    total_ll = coal_ll + rec_ll
+    if return_details
+        return (
+            loglik = total_ll,
+            coal_loglik = coal_ll,
+            rec_loglik = rec_ll,
+            rec_exposure = rec_exposure,
+            node_posteriors = node_posteriors
+        )
+    end
+    return total_ll
+end
+
+"""
+    constant_coalre_logpdf(arg::ReassortmentARG, traj::TFGYC, ρ_const::Real; nsub=4)
+
+Evaluate the constant-rate `CoalRe` baseline log-likelihood using the demographic trajectory
+`(F, G, Y)` from `traj` and a constant reassortment rate `ρ_const`.
+"""
+constant_coalre_logpdf(arg::ReassortmentARG, traj::TFGYC, ρ_const::Real; nsub::Int = 4) =
+    reassort_sc_logpdf(arg, traj; nsub = nsub, const_rho = ρ_const)
+
+"""
+    profile_constant_coalre_logpdf(arg::ReassortmentARG, traj::TFGYC; nsub=4) -> (loglik, ρ_mle)
+
+Evaluate the exact **profile maximum log-likelihood** of constant-rate `CoalRe` over all
+`ρ_const > 0` in closed form: `ρ_mle = nreassortments(arg) / exposure`!
+"""
+function profile_constant_coalre_logpdf(arg::ReassortmentARG, traj::TFGYC{T}; nsub::Int = 4) where {T<:Real}
+    det1 = reassort_sc_logpdf(arg, traj; nsub = nsub, const_rho = one(T), return_details = true)
+    nrec = nreassortments(arg)
+    exp_t = det1.rec_exposure
+    if nrec == 0
+        # Supremum as ρ -> 0+ gives rec_ll -> 0
+        return (loglik = det1.coal_loglik, ρ_mle = zero(T))
+    end
+    ρ_mle = T(nrec) / max(exp_t, T(1e-12))
+    ll = reassort_sc_logpdf(arg, traj; nsub = nsub, const_rho = ρ_mle)
+    return (loglik = ll, ρ_mle = ρ_mle)
+end
+
+"""
+    single_tree_sc_logpdf(tree::MarginalTimeTree, traj::TFGYC{T}; nsub=4, return_details=false) -> T
+    single_tree_sc_logpdf(arg::ReassortmentARG, traj::TFGYC{T}; segment=1, nsub=4, return_details=false) -> T
+
+Evaluate the standard single-tree Volz (2012) Structured Coalescent log-likelihood on a
+`MarginalTimeTree` (or on `marginal_tree(arg, segment)`), completely ignoring reassortment.
+Fully `ForwardDiff`-differentiable!
+"""
+function single_tree_sc_logpdf(
+    tree::MarginalTimeTree,
+    traj::TFGYC{T};
+    nsub::Int = 4,
+    return_details::Bool = false
+) where {T<:Real}
+    # Convert MarginalTimeTree into a 1-segment ReassortmentARG so the exact same
+    # ForwardDiff-verified Volz SC engine scores it with zero code duplication!
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    bit1 = UInt64(1)
+    nodes = Vector{ARGNode}(undef, ntot)
+    for u in 1:ntot
+        if u <= nt
+            nodes[u] = ARGNode(u, NODE_SAMPLE, tree.node_times[u], tree.node_heights[u],
+                               tree.tip_states[u], bit1, tree.tip_labels[u])
+        else
+            nodes[u] = ARGNode(u, NODE_COALESCENCE, tree.node_times[u], tree.node_heights[u],
+                               0, bit1, "")
+        end
+    end
+    nedges = size(tree.edge, 1)
+    edges = Vector{ARGEdge}(undef, nedges)
+    for e in 1:nedges
+        edges[e] = ARGEdge(tree.edge[e, 1], tree.edge[e, 2], bit1, tree.edge_length[e])
+    end
+    arg1 = ReassortmentARG(1, ["seg_$(tree.segment)"], copy(traj.demes), tree.max_sample_time, nodes, edges)
+    return reassort_sc_logpdf(arg1, traj; nsub = nsub, return_details = return_details)
+end
+
+single_tree_sc_logpdf(
+    arg::ReassortmentARG,
+    traj::TFGYC;
+    segment::Int = 1,
+    nsub::Int = 4,
+    return_details::Bool = false
+) = reassort_sc_logpdf(marginal_subarg(arg, segment), traj; nsub = nsub, return_details = return_details)
