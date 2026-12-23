@@ -1,0 +1,11 @@
+[deps]
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+PhyloARG = "b4f8c2a1-7e3d-4c9b-a512-9d6e3f81a402"
+PhyloInterfaces = "e69e4a60-0291-42ce-9ecf-fb05e2d98852"
+
+[sources]
+PhyloARG = {path = ".."}
+PhyloInterfaces = {rev = "main", url = "https://github.com/evorecipes/PhyloInterfaces.jl"}
+
+[compat]
+Documenter = "1"

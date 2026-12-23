@@ -107,6 +107,9 @@ ReassortmentARG(nsegments::Int, segment_names::Vector{String}, demes::Vector{Str
 """Number of sampled tips in `arg`."""
 nsamples(arg::ReassortmentARG) = count(n -> n.kind == NODE_SAMPLE, arg.nodes)
 
+PhyloInterfaces.demes(arg::ReassortmentARG) = arg.demes
+PhyloInterfaces.ndemes(arg::ReassortmentARG) = length(arg.demes)
+
 """Number of segments tracked by `arg`."""
 nsegments(arg::ReassortmentARG) = arg.nsegments
 

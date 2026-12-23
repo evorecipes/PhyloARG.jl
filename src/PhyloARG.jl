@@ -71,7 +71,15 @@ export AbstractPhyloARG,
        validate_arg,
        marginal_tree,
        marginal_subarg,
-       write_extended_newick
+       write_extended_newick,
+       NodeTable,
+       EdgeTable,
+       RecombinationTable,
+       TreeSequenceARG,
+       breakpoints,
+       reassortment_to_tree_sequence,
+       parse_extended_newick,
+       parse_coalre_nexus
 
 export TFGYC,
        coinfection_hazards,
@@ -87,6 +95,7 @@ export simulate_seccr_arg,
        simulate_remaster_arg
 
 export reassort_sc_logpdf,
+       reassort_sc_particle_logpdf,
        constant_coalre_logpdf,
        profile_constant_coalre_logpdf,
        single_tree_sc_logpdf
@@ -96,7 +105,9 @@ export congruent_pair_audit,
        zoonotic_colocation_audit
 
 export fit_reassort_sc_mle,
-       sample_reassort_sc_hmc
+       sample_reassort_sc_hmc,
+       simulate_stochastic_tfgyc,
+       sample_reassort_sc_pmmh
 
 export CoinfectionReactionSpec,
        classify_coinfection_reactions,
@@ -104,20 +115,49 @@ export CoinfectionReactionSpec,
 
 export Alignment,
        SitePatterns,
+       AbstractSubstitutionModel,
        HKY85,
        JC69,
+       GTR,
+       DiscreteGamma,
+       UCLNClock,
+       ucln_logprior,
        ntaxa,
        nsites,
        read_fasta,
        compress_patterns,
        hky85_transition_matrix,
+       transition_matrix,
        tree_sequence_loglik,
+       branch_collapse_supports,
        branch_alrt_supports,
        arg_sequence_loglik,
        simulate_arg_sequences
 
 export tree_to_shared_arg,
-       run_joint_arg_mcmc
+       run_joint_arg_mcmc,
+       run_tempered_arg_mcmc
+
+export JointSkylineModel,
+       CoupledSkylineModel,
+       SkylineSufficientStats,
+       skyline_sufficient_stats,
+       skyline_reassort_logpdf,
+       gmrf_logprior,
+       bivariate_gmrf_logprior,
+       fit_joint_skyline,
+       sample_joint_skyline_hmc,
+       fit_coupled_skyline
+
+export RecombinationMap,
+       sequence_length,
+       rate_at,
+       integrate_map,
+       tree_sequence_sc_logpdf,
+       simulate_tree_sequence_arg,
+       tree_sequence_sequence_loglik,
+       tree_to_tree_sequence,
+       run_tree_sequence_mcmc
 
 export four_gamete_scan,
        host_recombination_enrichment,
@@ -134,6 +174,7 @@ export ntips, ninternal, ntotal_nodes, root_node, tip_labels, edge_matrix,
        migration_matrices, population_vectors
 
 include("arg.jl")
+include("tree_sequence.jl")
 include("models.jl")
 include("simulate.jl")
 include("reassort_sc.jl")
@@ -142,6 +183,8 @@ include("inference.jl")
 include("reaction_compiler.jl")
 include("sequences.jl")
 include("network_mcmc.jl")
+include("skyline.jl")
+include("tree_sequence_inference.jl")
 include("sesmc_prime.jl")
 
 end # module PhyloARG

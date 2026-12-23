@@ -281,3 +281,232 @@ function sample_reassort_sc_hmc(
         ess = ess
     )
 end
+
+# ==============================================================================
+# Stochastic Finite-Population Trajectory Generator & Pseudo-Marginal MH (PMMH)
+# ==============================================================================
+
+"""
+    simulate_stochastic_tfgyc(model::SIRCoinfectionModel, tspan; ngrid=200, rng=Random.default_rng()) -> TFGYC{Float64}
+
+Simulate one exact finite-population continuous-time Gillespie SSA epidemic trajectory of
+`model` (with directed ordered-pair superinfection propensity `σ β I1 (I1 - 1) / N`) and
+project it onto a `TFGYC{Float64}` continuous-coalescent surrogate trajectory for
+stochastic-epidemic `ReassortSC` evaluation and [`sample_reassort_sc_pmmh`](@ref).
+
+Note: Records the exact un-clamped total infected count `Y = I1 + I2` (including `0.0` upon
+extinction) so downstream likelihood checks can assign zero likelihood (`-Inf`) whenever
+active ancestral lineages require an infected population during an extinct interval.
+"""
+function simulate_stochastic_tfgyc(
+    model::SIRCoinfectionModel,
+    tspan::Tuple{Real, Real};
+    ngrid::Int = 200,
+    rng::AbstractRNG = Random.default_rng()
+)::TFGYC{Float64}
+    t0, t1 = Float64(tspan[1]), Float64(tspan[2])
+    times = collect(range(t0, t1; length = ngrid))
+    heights = [t1 - t for t in reverse(times)]
+    N = Float64(model.N)
+    β = Float64(model.β)
+    β2 = Float64(model.β2)
+    γ = Float64(model.γ)
+    γ2 = Float64(model.γ2)
+    σ = Float64(model.σ_co)
+    η = Float64(model.η)
+    ϕ = Float64(model.phi)
+
+    I1 = round(Int, Float64(model.I0))
+    I2 = 0
+    R = 0
+    S = max(0, round(Int, N) - I1 - I2 - R)
+
+    S_grid = Vector{Float64}(undef, ngrid)
+    I1_grid = Vector{Float64}(undef, ngrid)
+    I2_grid = Vector{Float64}(undef, ngrid)
+
+    t = t0
+    g_idx = 1
+    while g_idx <= ngrid && times[g_idx] <= t
+        S_grid[g_idx] = Float64(S); I1_grid[g_idx] = Float64(I1); I2_grid[g_idx] = Float64(I2)
+        g_idx += 1
+    end
+
+    while t < t1 && g_idx <= ngrid
+        r_inf1 = (β * S * I1) / N
+        r_inf2 = (β2 * S * I2) / N
+        r_co = I1 >= 2 ? (σ * β * I1 * (I1 - 1)) / N : 0.0
+        r_rec1 = γ * I1
+        r_rec2 = γ2 * I2
+        r_res = η * I2
+        r_tot = r_inf1 + r_inf2 + r_co + r_rec1 + r_rec2 + r_res
+        if r_tot <= 0.0
+            while g_idx <= ngrid
+                S_grid[g_idx] = Float64(S); I1_grid[g_idx] = Float64(I1); I2_grid[g_idx] = Float64(I2)
+                g_idx += 1
+            end
+            break
+        end
+        dt = randexp(rng) / r_tot
+        t_next = t + dt
+        while g_idx <= ngrid && times[g_idx] < t_next
+            S_grid[g_idx] = Float64(S); I1_grid[g_idx] = Float64(I1); I2_grid[g_idx] = Float64(I2)
+            g_idx += 1
+        end
+        t_next > t1 && break
+        t = t_next
+
+        u = rand(rng) * r_tot
+        if u < r_inf1 + r_inf2
+            S -= 1; I1 += 1
+        elseif u < r_inf1 + r_inf2 + r_co
+            I1 -= 1; I2 += 1
+        elseif u < r_inf1 + r_inf2 + r_co + r_rec1
+            I1 -= 1; R += 1
+        elseif u < r_inf1 + r_inf2 + r_co + r_rec1 + r_rec2
+            I2 -= 1; R += 1
+        else
+            I2 -= 1; I1 += 1
+        end
+    end
+    while g_idx <= ngrid
+        S_grid[g_idx] = Float64(S); I1_grid[g_idx] = Float64(I1); I2_grid[g_idx] = Float64(I2)
+        g_idx += 1
+    end
+
+    Fs = Vector{Matrix{Float64}}(undef, ngrid)
+    Gs = Vector{Matrix{Float64}}(undef, ngrid)
+    Ys = Vector{Vector{Float64}}(undef, ngrid)
+    Ds = Vector{Vector{Float64}}(undef, ngrid)
+    Rs = Vector{Vector{Float64}}(undef, ngrid)
+    I2s = Vector{Vector{Float64}}(undef, ngrid)
+    Ss = Vector{Vector{Float64}}(undef, ngrid)
+
+    for (hi, ti) in enumerate(ngrid:-1:1)
+        Sg = S_grid[ti]
+        I1g = I1_grid[ti]
+        I2g = I2_grid[ti]
+        Ig = I1g + I2g
+        tr_tot = (β * Sg * I1g + β2 * Sg * I2g) / N
+        Fmat = zeros(Float64, 1, 1)
+        Fmat[1, 1] = ϕ * tr_tot
+        Gmat = zeros(Float64, 1, 1)
+        # Backward reassortment hazard from I2 donors: β2 * S * I2 / (N * I1)
+        ρ = I1g >= 1.0 ? (β2 * Sg * I2g) / (N * I1g) : 0.0
+        Fs[hi] = Fmat
+        Gs[hi] = Gmat
+        Ys[hi] = [Ig]
+        Ds[hi] = [γ * I1g + γ2 * I2g]
+        Rs[hi] = [ρ]
+        I2s[hi] = [I2g]
+        Ss[hi] = [Sg]
+    end
+    return TFGYC{Float64}(times, heights, Fs, Gs, Ys, Ds, Rs, I2s, Ss, ["I"])
+end
+
+"""
+    sample_reassort_sc_pmmh(arg, traj_sampler, logprior_fn, θ_init; nparticles=16, nsamples=300, warmup=100, prop_sd=0.10, nsub=2, rng=Random.default_rng())
+
+Exact **Pseudo-Marginal / Particle Marginal Metropolis–Hastings (PMMH)** sampler targeting
+the stochastic-trajectory surrogate marginalized posterior:
+
+    p(θ | ARG) ∝ p(θ) · E_{E ~ p(E | θ)}[p_ReassortSC(ARG | E)]
+
+At each proposal `θ'`, draws `nparticles` independent stochastic epidemic trajectories
+`E_1, …, E_M = traj_sampler(θ', rng)` (e.g. via [`simulate_stochastic_tfgyc`](@ref)),
+assigns zero likelihood (`-Inf`) to any trajectory that hits extinction (`Y == 0`) during
+the ARG's active ancestral interval `[0, arg_height(arg)]` (never discarding extinct draws
+from the denominator `M`), forms the exact unbiased likelihood estimator
+`log p̂_M(ARG | θ') = logsumexp_m(log p(ARG | E_m)) - log(M)`, and performs pseudo-marginal
+Metropolis–Hastings acceptance retaining `log p̂_M` for the current state.
+
+Returns `(samples, loglik_hats, accept_rate)`.
+"""
+function sample_reassort_sc_pmmh(
+    arg::ReassortmentARG,
+    traj_sampler::Function,
+    logprior_fn::Function,
+    θ_init::AbstractVector{<:Real};
+    nparticles::Int = 16,
+    nsamples::Int = 300,
+    warmup::Int = 100,
+    prop_sd::Union{Real, AbstractVector{<:Real}} = 0.10,
+    nsub::Int = 2,
+    rng::AbstractRNG = Random.default_rng()
+)
+    d = length(θ_init)
+    θ = Float64.(collect(θ_init))
+    sds = prop_sd isa Real ? fill(Float64(prop_sd), d) : Float64.(collect(prop_sd))
+    length(sds) == d || throw(DimensionMismatch("prop_sd length must match θ_init"))
+    h_active_max = arg_height(arg)
+
+    function _has_active_extinction(tr::TFGYC)::Bool
+        for (i, h) in enumerate(tr.heights)
+            if h <= h_active_max + 1e-12 && any(y -> y <= 0.0, tr.Ys[i])
+                return true
+            end
+        end
+        return false
+    end
+
+    function _unbiased_loglik(θv::Vector{Float64})::Float64
+        lls = Vector{Float64}(undef, nparticles)
+        for m in 1:nparticles
+            tr = traj_sampler(θv, rng)
+            if _has_active_extinction(tr)
+                lls[m] = -Inf
+            else
+                lls[m] = Float64(reassort_sc_logpdf(arg, tr; nsub = nsub))
+            end
+        end
+        mx = maximum(lls)
+        !isfinite(mx) && return -Inf
+        # Denominator remains exact `nparticles` (including extinct -Inf particles!)
+        s = 0.0
+        for ll in lls
+            if isfinite(ll)
+                s += exp(ll - mx)
+            end
+        end
+        return mx + log(s) - log(Float64(nparticles))
+    end
+
+    lp = Float64(logprior_fn(θ))
+    ll_hat = isfinite(lp) ? _unbiased_loglik(θ) : -Inf
+    isfinite(lp + ll_hat) || error("Initial θ_init has non-finite PMMH log-posterior")
+
+    samples = Matrix{Float64}(undef, nsamples, d)
+    ll_hats = Vector{Float64}(undef, nsamples)
+    acc_post = 0
+    total_iters = warmup + nsamples
+
+    for it in 1:total_iters
+        θ_prop = θ .+ randn(rng, d) .* sds
+        lp_prop = Float64(logprior_fn(θ_prop))
+        if isfinite(lp_prop)
+            ll_prop = _unbiased_loglik(θ_prop)
+            log_α = (lp_prop + ll_prop) - (lp + ll_hat)
+            if isfinite(log_α) && log(rand(rng)) < log_α
+                θ = θ_prop
+                lp = lp_prop
+                ll_hat = ll_prop
+                if it > warmup
+                    acc_post += 1
+                end
+            end
+        end
+        if it > warmup
+            k = it - warmup
+            @inbounds for j in 1:d
+                samples[k, j] = θ[j]
+            end
+            ll_hats[k] = ll_hat
+        end
+    end
+
+    return (
+        samples = samples,
+        loglik_hats = ll_hats,
+        accept_rate = acc_post / max(1, nsamples)
+    )
+end

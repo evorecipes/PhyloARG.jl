@@ -52,45 +52,114 @@ end
     return c
 end
 
-# Single RK4 step for Volz backward lineage-state ODE dp/dh for a vector of active deme vectors
+# Single RK4 step for Volz backward lineage-state ODE dp/dh for a vector of active deme vectors.
+# `survival_feedback`:
+#   - `:none`: pure Volz backward migration+transmission ODE `dp/dh = B p`
+#   - `:splitting`: exact single-lineage splitting-survival conditioning `-w_i p_k (ρ_k - pᵀ ρ)`
+#   - `:full`: product-closure splitting + coalescent survival conditioning
+#     `-p_k [w_i (ρ_k - pᵀ ρ) + (b_{i,k} - pᵀ b_i)]`, where `b_{i,k} = ∑_{j ≠ i} (M p_j)_k`.
 function _volz_rk4_step!(
     p_vecs::Vector{Vector{T}},
+    eff_s::Vector{Int},
     traj::TFGYC{T},
     h0::Float64,
-    dh::Float64
+    dh::Float64;
+    survival_feedback::Symbol = :none,
+    const_rho::Union{Nothing, T} = nothing
 ) where {T<:Real}
     m = ndemes(traj)
     m <= 1 && return nothing
 
-    function _rate_matrix(h::Float64)
-        F, G, Y, _ = eval_tfgyc(traj, h)
-        Q = zeros(T, m, m)
+    function _rates_at(h::Float64)
+        F, G, Y, R = eval_tfgyc(traj, h)
+        B = zeros(T, m, m)
         for l in 1:m
             Yl = max(Y[l], T(1e-9))
-            row_sum = zero(T)
+            col_sum = zero(T)
             for k in 1:m
                 k == l && continue
-                # Backward transition rate l -> k
+                # Column generator B[k, l] = backward transition rate l -> k
                 r = (G[k, l] + F[k, l]) / Yl
-                Q[k, l] = r
-                row_sum += r
+                B[k, l] = r
+                col_sum += r
             end
-            Q[l, l] = -row_sum
+            B[l, l] = -col_sum
         end
-        return Q
+        M = Matrix{T}(undef, m, m)
+        if survival_feedback === :full
+            for k in 1:m
+                Yk = max(Y[k], T(1e-9))
+                for l in 1:m
+                    Yl = max(Y[l], T(1e-9))
+                    M[k, l] = (F[k, l] + F[l, k]) / (Yk * Yl)
+                end
+            end
+        end
+        return B, M, R
     end
 
-    Q1 = _rate_matrix(h0)
-    Q2 = _rate_matrix(h0 + 0.5 * dh)
-    Q4 = _rate_matrix(h0 + dh)
+    use_split_fb = (survival_feedback === :splitting || survival_feedback === :full) && const_rho === nothing
+    use_coal_fb = (survival_feedback === :full)
+    B1, M1, R1 = _rates_at(h0)
+    B2, M2, R2 = _rates_at(h0 + 0.5 * dh)
+    B4, M4, R4 = _rates_at(h0 + dh)
 
-    for p in p_vecs
-        k1 = Q1 * p
-        k2 = Q2 * (p .+ (0.5 * dh) .* k1)
-        k3 = Q2 * (p .+ (0.5 * dh) .* k2)
-        k4 = Q4 * (p .+ dh .* k3)
-        p_new = p .+ (dh / 6.0) .* (k1 .+ 2.0 .* k2 .+ 2.0 .* k3 .+ k4)
-        # Keep probabilities strictly on the simplex
+    n_act = length(p_vecs)
+    w_vec = Float64[eff_s[i] >= 2 ? (1.0 - ldexp(1.0, 1 - eff_s[i])) : 0.0 for i in 1:n_act]
+
+    function _system_rhs(B::Matrix{T}, M::Matrix{T}, R::Vector{T}, ps::Vector{Vector{T}})
+        A = zeros(T, m)
+        if use_coal_fb
+            for i in 1:n_act, k in 1:m
+                A[k] += ps[i][k]
+            end
+        end
+        dps = Vector{Vector{T}}(undef, n_act)
+        for i in 1:n_act
+            p = ps[i]
+            dp = B * p
+            if use_split_fb && w_vec[i] > 0.0
+                ρ_bar = zero(T)
+                for l in 1:m
+                    ρ_bar += p[l] * R[l]
+                end
+                wi = T(w_vec[i])
+                for k in 1:m
+                    dp[k] -= wi * p[k] * (R[k] - ρ_bar)
+                end
+            end
+            if use_coal_fb && n_act > 1
+                # b_{i,k} = (M * (A - p_i))_k
+                b = Vector{T}(undef, m)
+                b_bar = zero(T)
+                for k in 1:m
+                    bk = zero(T)
+                    for l in 1:m
+                        bk += M[k, l] * (A[l] - p[l])
+                    end
+                    b[k] = bk
+                    b_bar += p[k] * bk
+                end
+                for k in 1:m
+                    dp[k] -= p[k] * (b[k] - b_bar)
+                end
+            end
+            dps[i] = dp
+        end
+        return dps
+    end
+
+    k1 = _system_rhs(B1, M1, R1, p_vecs)
+    p2 = [p_vecs[i] .+ (0.5 * dh) .* k1[i] for i in 1:n_act]
+    k2 = _system_rhs(B2, M2, R2, p2)
+    p3 = [p_vecs[i] .+ (0.5 * dh) .* k2[i] for i in 1:n_act]
+    k3 = _system_rhs(B2, M2, R2, p3)
+    p4 = [p_vecs[i] .+ dh .* k3[i] for i in 1:n_act]
+    k4 = _system_rhs(B4, M4, R4, p4)
+
+    for i in 1:n_act
+        p = p_vecs[i]
+        p_new = p .+ (dh / 6.0) .* (k1[i] .+ 2.0 .* k2[i] .+ 2.0 .* k3[i] .+ k4[i])
         s = zero(T)
         for j in 1:m
             v = p_new[j] > zero(T) ? p_new[j] : zero(T)
@@ -202,8 +271,13 @@ function reassort_sc_logpdf(
     traj::TFGYC{T};
     nsub::Int = 4,
     const_rho::Union{Nothing, Real} = nothing,
+    include_survival_feedback::Bool = false,
+    survival_feedback::Symbol = :none,
     return_details::Bool = false
 ) where {T<:Real}
+    fb_mode = survival_feedback === :none && include_survival_feedback ? :splitting : survival_feedback
+    fb_mode in (:none, :splitting, :full) ||
+        throw(ArgumentError("survival_feedback must be :none, :splitting, or :full"))
     RT = const_rho === nothing ? T : promote_type(T, typeof(const_rho))
     crho = const_rho === nothing ? nothing : RT(const_rho)
 
@@ -263,7 +337,9 @@ function reassort_sc_logpdf(
             λc0, λr0 = _instant_hazards(p_vecs, eff_s, traj_RT, h_sub, crho)
             for _ in 1:nsteps
                 if m > 1
-                    _volz_rk4_step!(p_vecs, traj_RT, h_sub, dt)
+                    _volz_rk4_step!(p_vecs, eff_s, traj_RT, h_sub, dt;
+                                    survival_feedback = fb_mode,
+                                    const_rho = crho)
                 end
                 h_next = h_sub + dt
                 λc1, λr1 = _instant_hazards(p_vecs, eff_s, traj_RT, h_next, crho)
@@ -440,7 +516,9 @@ function reassort_sc_logpdf(
         λc0, λr0 = _instant_hazards(p_vecs, eff_s, traj_RT, h_sub, crho)
         for _ in 1:nsteps
             if m > 1
-                _volz_rk4_step!(p_vecs, traj_RT, h_sub, dt)
+                _volz_rk4_step!(p_vecs, eff_s, traj_RT, h_sub, dt;
+                                survival_feedback = fb_mode,
+                                const_rho = crho)
             end
             h_next = h_sub + dt
             λc1, λr1 = _instant_hazards(p_vecs, eff_s, traj_RT, h_next, crho)
@@ -537,3 +615,378 @@ single_tree_sc_logpdf(
     nsub::Int = 4,
     return_details::Bool = false
 ) = reassort_sc_logpdf(marginal_subarg(arg, segment), traj; nsub = nsub, return_details = return_details)
+
+# ==============================================================================
+# Exact Joint-State Multi-Deme Bootstrap Particle Filter (SMC) Likelihood
+# ==============================================================================
+
+"""
+    reassort_sc_particle_logpdf(arg::ReassortmentARG, traj::TFGYC; nparticles=256, nsub=4, const_rho=nothing, occupancy_correction=false, enforce_capacity=false, rng=StableRNG(1))
+
+Estimate the **exact joint-state multi-deme** `ReassortSC` log-likelihood `log p(ARG | traj)`
+via an event-driven Sequential Monte Carlo (bootstrap particle filter) over discrete deme
+configurations `K ∈ {1,…,m}^{n_act}` of all active lineages simultaneously.
+
+Key properties:
+- **Exact event-driven CTMC holding-time integration** over each environmental substep
+  (eliminating Strang splitting error on piecewise-constant intervals).
+- **Exact joint host co-location** `K_a = K_b = K_c` at every reassortment split without
+  factorized-marginal leakage (`P(K_a ≠ K_b) = 0`).
+- **Two migration generator modes**:
+  - `occupancy_correction = false` (default): independent-migration structured coalescent
+    generator `Q_{l→k} = (G_{kl} + F_{kl}) / Y_l` (directly comparable to Volz marginal ODEs).
+  - `occupancy_correction = true`: interacting finite-population donor-sampling generator
+    `q_i(K, K^{i→k}) = G_{kl}/Y_l + (F_{kl}/Y_l) * max(0, 1 - c_k(K)/Y_k)` preventing
+    non-coalescing transmission-driven migration into saturated demes (Volz 2012; Müller et al. 2017).
+- **Capacity enforcement (`enforce_capacity = true`)**: assigns zero weight (`-Inf`) to any
+  particle whose configuration exceeds deme size (`c_k > Y_k`).
+- **Unbiased likelihood estimator** `E[exp(loglik)] = Z_discretized` under adaptive
+  systematic resampling (collapsing deterministically to `reassort_sc_logpdf` for `m = 1`).
+
+Returns `(loglik, ess_min, node_posteriors)`.
+"""
+function reassort_sc_particle_logpdf(
+    arg::ReassortmentARG,
+    traj::TFGYC;
+    nparticles::Int = 256,
+    nsub::Int = 4,
+    const_rho::Union{Nothing, Real} = nothing,
+    occupancy_correction::Bool = false,
+    enforce_capacity::Bool = false,
+    rng::AbstractRNG = StableRNG(1)
+)
+    m = ndemes(traj)
+    if m == 1
+        det = reassort_sc_logpdf(arg, traj; nsub = nsub, const_rho = const_rho, return_details = true)
+        return (loglik = Float64(det.loglik), ess_min = Float64(nparticles), node_posteriors = det.node_posteriors)
+    end
+
+    crho = const_rho === nothing ? nothing : Float64(const_rho)
+    nseg = arg.nsegments
+    _, out_edges = _arg_adjacency(arg)
+    evs = _arg_events(arg)
+    ns_total = nsamples(arg)
+
+    active_keys = Tuple{Int, UInt64}[]
+    particles = [Int[] for _ in 1:nparticles]
+    log_w = fill(-log(Float64(nparticles)), nparticles)
+    seg_counts = zeros(Int, nseg)
+    seen_samples = 0
+    total_loglik = 0.0
+    ess_min = Float64(nparticles)
+    node_posteriors = Dict{Int, Vector{Float64}}()
+    prev_h = evs[1].height
+
+    function _norm_weights(lw::Vector{Float64})
+        mx = maximum(lw)
+        !isfinite(mx) && return (zeros(Float64, length(lw)), 0.0, -Inf)
+        w = exp.(lw .- mx)
+        sw = sum(w)
+        (sw <= 0.0 || !isfinite(sw)) && return (zeros(Float64, length(lw)), 0.0, -Inf)
+        log_z = mx + log(sw)
+        w ./= sw
+        ess = 1.0 / sum(abs2, w)
+        return (w, ess, log_z)
+    end
+
+    function _maybe_resample!()
+        w, ess, log_z = _norm_weights(log_w)
+        if !isfinite(log_z)
+            return false
+        end
+        ess_min = min(ess_min, ess)
+        if ess < 0.5 * nparticles
+            total_loglik += log_z
+            u0 = rand(rng) / nparticles
+            cdf = 0.0
+            j = 1
+            new_particles = Vector{Vector{Int}}(undef, nparticles)
+            for i in 1:nparticles
+                target = u0 + (i - 1) / nparticles
+                while j < nparticles && cdf + w[j] < target
+                    cdf += w[j]
+                    j += 1
+                end
+                new_particles[i] = copy(particles[j])
+            end
+            particles .= new_particles
+            fill!(log_w, -log(Float64(nparticles)))
+        end
+        return true
+    end
+
+    @inline function _particle_hazards(states::Vector{Int}, counts::Vector{Int}, eff_s::Vector{Int}, F, Y, R)
+        λc = 0.0
+        for k in 1:m
+            ck = counts[k]
+            ck == 0 && continue
+            Yk = max(Float64(Y[k]), 1e-9)
+            if ck >= 2
+                λc += (ck * (ck - 1)) * (Float64(F[k, k]) / (Yk * Yk))
+            end
+            for l in (k + 1):m
+                cl = counts[l]
+                cl == 0 && continue
+                Yl = max(Float64(Y[l]), 1e-9)
+                λc += (ck * cl) * ((Float64(F[k, l]) + Float64(F[l, k])) / (Yk * Yl))
+            end
+        end
+        λr = 0.0
+        for (i, s) in enumerate(eff_s)
+            if s >= 2
+                w_s = 1.0 - ldexp(1.0, 1 - s)
+                λr += w_s * (crho === nothing ? Float64(R[states[i]]) : crho)
+            end
+        end
+        return λc + λr
+    end
+
+    # Event-driven exact CTMC jump propagation + exact piecewise-constant holding-time survival
+    # integral over each environmental substep [h_sub, h_sub + dt].
+    function _propagate_interval!(h_start::Float64, h_end::Float64, eff_s::Vector{Int})
+        dh_tot = h_end - h_start
+        dh_tot <= 0.0 && return nothing
+        nsteps = max(nsub, ceil(Int, dh_tot / max(1e-6, (traj.heights[end] / 200.0))))
+        dt = dh_tot / nsteps
+        h_sub = h_start
+        counts = zeros(Int, m)
+        row_rates = zeros(Float64, m)
+        for _ in 1:nsteps
+            h_mid = h_sub + 0.5 * dt
+            F0, G0, Y0, R0 = eval_tfgyc(traj, h_mid)
+            for p in 1:nparticles
+                isfinite(log_w[p]) || continue
+                st = particles[p]
+                fill!(counts, 0)
+                for s_k in st
+                    counts[s_k] += 1
+                end
+                if enforce_capacity && any(k -> counts[k] > Float64(Y0[k]) + 1e-12, 1:m)
+                    log_w[p] = -Inf
+                    continue
+                end
+                t_rem = dt
+                while t_rem > 0.0
+                    # Compute exact total outgoing migration rate from current joint configuration
+                    # Note: for each lineage i in deme l, rate to k ≠ l is G[k,l]/Y[l] + (F[k,l]/Y[l]) * occ_factor(k)
+                    fill!(row_rates, 0.0)
+                    r_mig_tot = 0.0
+                    for l in 1:m
+                        cl = counts[l]
+                        cl == 0 && continue
+                        Yl = max(Float64(Y0[l]), 1e-9)
+                        r_l = 0.0
+                        for k in 1:m
+                            k == l && continue
+                            if enforce_capacity && counts[k] + 1 > Float64(Y0[k]) + 1e-12
+                                continue
+                            end
+                            occ_f = occupancy_correction ? max(0.0, 1.0 - counts[k] / max(Float64(Y0[k]), 1e-9)) : 1.0
+                            r_l += (Float64(G0[k, l]) + Float64(F0[k, l]) * occ_f) / Yl
+                        end
+                        row_rates[l] = cl * r_l
+                        r_mig_tot += row_rates[l]
+                    end
+
+                    λ_kill = _particle_hazards(st, counts, eff_s, F0, Y0, R0)
+                    if r_mig_tot <= 0.0
+                        log_w[p] -= λ_kill * t_rem
+                        break
+                    end
+                    τ = randexp(rng) / r_mig_tot
+                    if τ >= t_rem
+                        log_w[p] -= λ_kill * t_rem
+                        break
+                    end
+                    # Exact survival over holding interval [0, τ] before migration jump
+                    log_w[p] -= λ_kill * τ
+                    t_rem -= τ
+
+                    # Select source deme l proportional to row_rates[l]
+                    u_src = rand(rng) * r_mig_tot
+                    acc = 0.0
+                    src_l = 0
+                    for l in 1:m
+                        rl = row_rates[l]
+                        rl <= 0.0 && continue
+                        src_l = l
+                        acc += rl
+                        if u_src <= acc
+                            break
+                        end
+                    end
+                    src_l == 0 && continue
+                    # Select destination deme k ≠ src_l proportional to rate(src_l -> k)
+                    Yl = max(Float64(Y0[src_l]), 1e-9)
+                    r_src_single = row_rates[src_l] / max(1, counts[src_l])
+                    u_dst = rand(rng) * r_src_single
+                    acc_d = 0.0
+                    dst_k = src_l
+                    for k in 1:m
+                        k == src_l && continue
+                        if enforce_capacity && counts[k] + 1 > Float64(Y0[k]) + 1e-12
+                            continue
+                        end
+                        occ_f = occupancy_correction ? max(0.0, 1.0 - counts[k] / max(Float64(Y0[k]), 1e-9)) : 1.0
+                        acc_d += (Float64(G0[k, src_l]) + Float64(F0[k, src_l]) * occ_f) / Yl
+                        if u_dst <= acc_d
+                            dst_k = k
+                            break
+                        end
+                    end
+                    # Pick a uniformly random active lineage currently in src_l and move it to dst_k
+                    if dst_k != src_l
+                        pick_ord = rand(rng, 1:counts[src_l])
+                        seen_l = 0
+                        for i in eachindex(st)
+                            if st[i] == src_l
+                                seen_l += 1
+                                if seen_l == pick_ord
+                                    st[i] = dst_k
+                                    counts[src_l] -= 1
+                                    counts[dst_k] += 1
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            h_sub += dt
+        end
+        return nothing
+    end
+
+    for ev in evs
+        h_curr = ev.height
+        if h_curr > prev_h && !isempty(active_keys)
+            all_sampled = (seen_samples == ns_total)
+            eff_s = Int[_effective_seg_count(k[2], seg_counts, nseg, all_sampled) for k in active_keys]
+            _propagate_interval!(prev_h, h_curr, eff_s)
+        end
+        prev_h = h_curr
+        node = arg.nodes[ev.node_id]
+
+        if ev.kind == NODE_SAMPLE
+            seen_samples += 1
+            push!(active_keys, (node.id, node.mask))
+            for p in 1:nparticles
+                st = (1 <= node.deme <= m) ? node.deme : rand(rng, 1:m)
+                push!(particles[p], st)
+            end
+            for s in 1:nseg
+                if (node.mask & segment_bit(s)) != UInt64(0)
+                    seg_counts[s] += 1
+                end
+            end
+
+        elseif ev.kind == NODE_COALESCENCE
+            ch = out_edges[node.id]
+            k1 = (ch[1].child, ch[1].mask)
+            k2 = (ch[2].child, ch[2].mask)
+            idx1 = findfirst(==(k1), active_keys)
+            idx2 = findfirst(==(k2), active_keys)
+            (idx1 !== nothing && idx2 !== nothing) ||
+                error("Missing active child lineage at coalescence node $(node.id)")
+            F, _, Y, _ = eval_tfgyc(traj, h_curr)
+            hi, lo = idx1 > idx2 ? (idx1, idx2) : (idx2, idx1)
+            parent_states = Vector{Int}(undef, nparticles)
+            for p in 1:nparticles
+                k_a = particles[p][idx1]
+                k_b = particles[p][idx2]
+                Ya = max(Float64(Y[k_a]), 1e-9)
+                Yb = max(Float64(Y[k_b]), 1e-9)
+                r_ab = Float64(F[k_a, k_b]) / (Ya * Yb)
+                r_ba = Float64(F[k_b, k_a]) / (Yb * Ya)
+                rate = r_ab + r_ba
+                if rate <= 0.0
+                    log_w[p] = -Inf
+                    parent_states[p] = k_a
+                else
+                    log_w[p] += log(rate)
+                    parent_states[p] = (k_a == k_b || rand(rng) * rate < r_ab) ? k_a : k_b
+                end
+                deleteat!(particles[p], hi)
+                deleteat!(particles[p], lo)
+                push!(particles[p], parent_states[p])
+            end
+            w, _, log_z = _norm_weights(log_w)
+            if !isfinite(log_z)
+                return (loglik = -Inf, ess_min = 0.0, node_posteriors = node_posteriors)
+            end
+            post = zeros(Float64, m)
+            for p in 1:nparticles
+                post[parent_states[p]] += w[p]
+            end
+            node_posteriors[node.id] = post
+
+            overlap = ch[1].mask & ch[2].mask
+            for s in 1:nseg
+                if (overlap & segment_bit(s)) != UInt64(0)
+                    seg_counts[s] -= 1
+                end
+            end
+            deleteat!(active_keys, hi); deleteat!(active_keys, lo)
+            push!(active_keys, (node.id, ch[1].mask | ch[2].mask))
+            _maybe_resample!() || return (loglik = -Inf, ess_min = 0.0, node_posteriors = node_posteriors)
+
+        elseif ev.kind == NODE_REASSORTMENT
+            ch = out_edges[node.id]
+            kc = (ch[1].child, ch[1].mask)
+            idxc = findfirst(==(kc), active_keys)
+            idxc !== nothing || error("Missing active child lineage at reassortment node $(node.id)")
+            m_left = node.left_mask
+            m_right = node.right_mask
+            if m_left == UInt64(0) || m_right == UInt64(0)
+                parent_edges = ARGEdge[e for e in arg.edges if e.child == node.id]
+                m_left = parent_edges[1].mask
+                m_right = parent_edges[2].mask
+            end
+            all_sampled = (seen_samples == ns_total)
+            sc = _effective_seg_count(ch[1].mask, seg_counts, nseg, all_sampled)
+            sc >= 2 || return (loglik = -Inf, ess_min = 0.0, node_posteriors = node_posteriors)
+            part_prob = ldexp(1.0, 1 - sc)
+            _, _, _, R = eval_tfgyc(traj, h_curr)
+
+            rec_states = Vector{Int}(undef, nparticles)
+            for p in 1:nparticles
+                kc_st = particles[p][idxc]
+                rec_states[p] = kc_st
+                rate = part_prob * (crho === nothing ? Float64(R[kc_st]) : crho)
+                if rate <= 0.0
+                    log_w[p] = -Inf
+                else
+                    log_w[p] += log(rate)
+                end
+                # Exact co-location: BOTH parental branches inherit discrete state kc_st!
+                push!(particles[p], kc_st)
+            end
+            w, _, log_z = _norm_weights(log_w)
+            if !isfinite(log_z)
+                return (loglik = -Inf, ess_min = 0.0, node_posteriors = node_posteriors)
+            end
+            post = zeros(Float64, m)
+            for p in 1:nparticles
+                post[rec_states[p]] += w[p]
+            end
+            node_posteriors[node.id] = post
+
+            active_keys[idxc] = (node.id, m_left)
+            push!(active_keys, (node.id, m_right))
+            _maybe_resample!() || return (loglik = -Inf, ess_min = 0.0, node_posteriors = node_posteriors)
+        end
+    end
+
+    # Right-censored tail survival up to horizon_height
+    h_end = min(arg.horizon_height, traj.heights[end])
+    if h_end > prev_h + 1e-12 && length(active_keys) > 1
+        all_sampled = (seen_samples == ns_total)
+        eff_s = Int[_effective_seg_count(k[2], seg_counts, nseg, all_sampled) for k in active_keys]
+        _propagate_interval!(prev_h, h_end, eff_s)
+    end
+
+    _, ess_final, log_z_final = _norm_weights(log_w)
+    ess_min = min(ess_min, ess_final)
+    total_loglik += log_z_final
+    return (loglik = total_loglik, ess_min = ess_min, node_posteriors = node_posteriors)
+end

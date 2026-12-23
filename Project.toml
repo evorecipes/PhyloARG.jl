@@ -1,7 +1,7 @@
 name = "PhyloARG"
 uuid = "b4f8c2a1-7e3d-4c9b-a512-9d6e3f81a402"
+version = "0.3.0"
 authors = ["Simon D. W. Frost <sdwfrost@gmail.com>"]
-version = "0.1.0"
 
 [deps]
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
@@ -23,11 +23,11 @@ Catalyst = "479239e8-5488-4da2-87a7-35f2df7eef83"
 ModelingToolkit = "961ee093-0014-501f-94e3-6117800e7a78"
 Symbolics = "0c5d862f-8b57-4792-8d23-62f2024744c7"
 
+[sources]
+PhyloInterfaces = {rev = "main", url = "https://github.com/evorecipes/PhyloInterfaces.jl"}
+
 [extensions]
 PhyloARGCatalystExt = ["Catalyst", "ModelingToolkit", "Symbolics"]
-
-[sources]
-PhyloInterfaces = {path = "../PhyloInterfaces.jl"}
 
 [compat]
 Catalyst = "14, 15, 16"
@@ -42,7 +42,7 @@ SciMLBase = "2, 3"
 StableRNGs = "1"
 StatsBase = "0.34"
 Symbolics = "6, 7"
-julia = "1.10"
+julia = "1.11"
 
 [extras]
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
